@@ -70,6 +70,13 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
+// Custom result struct to handle JSON parsing issues
+type resultResponse struct {
+	Error          *string                    `json:"error,omitempty"`
+	Failure        string                     `json:"failure,omitempty"`
+	ProjectResults []command.ProjectResult    `json:"projects,omitempty"`
+}
+
 func (p *possiblyTemporaryError) Temporary() bool {
 	return true
 }
@@ -120,7 +127,7 @@ func (c *Client) PlanSummary(ctx context.Context, req *PlanSummaryRequest) (*Pla
 		return nil, fmt.Errorf("unauthorized request to %s: %s", destination, errResp.Error)
 	}
 
-	var bodyResult command.Result
+	var bodyResult resultResponse
 	if err := json.NewDecoder(&fullBody).Decode(&bodyResult); err != nil {
 		retErr := fmt.Errorf("error decoding plan response(code:%d)(status:%s)(body:%s): %w", resp.StatusCode, resp.Status, fullBody.String(), err)
 		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusInternalServerError {
@@ -135,7 +142,7 @@ func (c *Client) PlanSummary(ctx context.Context, req *PlanSummaryRequest) (*Pla
 	}
 
 	if bodyResult.Error != nil {
-		return nil, fmt.Errorf("error making plan request: %w", bodyResult.Error)
+		return nil, fmt.Errorf("error making plan request: %s", *bodyResult.Error)
 	}
 	if bodyResult.Failure != "" {
 		return nil, fmt.Errorf("failure making plan request: %s", bodyResult.Failure)
