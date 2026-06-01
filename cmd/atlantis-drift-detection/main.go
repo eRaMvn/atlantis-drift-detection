@@ -36,6 +36,10 @@ type config struct {
 	WorkflowRepo       string        `env:"WORKFLOW_REPO"`
 	WorkflowId         string        `env:"WORKFLOW_ID"`
 	WorkflowRef        string        `env:"WORKFLOW_REF"`
+	// AtlantisPlanTimeout bounds each synchronous /api/plan call so a hung
+	// request cannot block the whole run indefinitely. Atlantis plans run
+	// server-side and can take minutes, so the default is generous.
+	AtlantisPlanTimeout time.Duration `env:"ATLANTIS_PLAN_TIMEOUT,default=5m"`
 }
 
 func loadEnvIfExists() error {
@@ -133,7 +137,7 @@ func main() {
 		AtlantisClient: &atlantis.Client{
 			AtlantisHostname: cfg.AtlantisHostname,
 			Token:            cfg.AtlantisToken,
-			HTTPClient:       http.DefaultClient,
+			HTTPClient:       &http.Client{Timeout: cfg.AtlantisPlanTimeout},
 		},
 		ParallelRuns:       cfg.ParallelRuns,
 		ResultCache:        cache,
@@ -145,6 +149,11 @@ func main() {
 		SkipWorkspaceCheck: cfg.SkipWorkspaceCheck,
 	}
 	if err := d.Drift(ctx); err != nil {
-		logger.Panic("failed to drift", zap.Error(err))
+		// Drift failures are operational (a plan timed out, a project couldn't be
+		// planned), not programming bugs, so exit non-zero without a panic stack
+		// trace. The detail is already in the structured error.
+		logger.Error("drift detection finished with errors", zap.Error(err))
+		_ = logger.Sync()
+		os.Exit(1)
 	}
 }

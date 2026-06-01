@@ -58,7 +58,7 @@ jobs:
             type=ref,event=pr
             type=semver,pattern=v{{major}},enable=${{ github.event_name == 'push' && contains(github.ref, 'refs/tags/') }}
           images: |
-            ghcr.io/cresta/atlantis-drift-detection
+            ghcr.io/eramvn/atlantis-drift-detection
       - name: Build and push
         uses: docker/build-push-action@v6
         with:

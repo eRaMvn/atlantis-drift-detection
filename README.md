@@ -122,9 +122,21 @@ jobs:
 | `PARALLEL_RUNS`          | The number of parallel runs to use                                               | No       | `1`                        | `10`                                                                |
 | `DYNAMODB_TABLE`         | The name of the DynamoDB table to use for caching results                        | No       | `atlantis-drift-detection` | `atlantis-drift-detection`                                          |
 | `CACHE_VALID_DURATION`   | The duration that previous results are still valid                               | No       | `24h`                      | `180h`                                                              |
+| `ATLANTIS_PLAN_TIMEOUT`  | Per-plan HTTP timeout. Atlantis plans run synchronously and may take minutes      | No       | `5m`                       | `10m`                                                               |
 | `GITHUB_APP_ID`          | An application ID to use for github API calls                                    | No       |                            | `123123`                                                            |
 | `GITHUB_INSTALLATION_ID` | An application install ID to use for github API calls                            | No       |                            | `123123`                                                            |
 | `GITHUB_PEM_KEY`         | A GitHub PEM key of an application, used to authenticate the app for API calls   | No       |                            | `1231DEADBEAF....`                                                  |
+
+# Terraform version
+
+The container is **not** pinned to a single Terraform version. It ships
+[tenv](https://github.com/tofuutils/tenv), and the bundled `terraform` proxy
+resolves the version each project requires (from its `required_version`
+constraint, a `.terraform-version` file, or `.tool-versions`) and installs it on
+demand (`TENV_AUTO_INSTALL=true`). Terraform is only invoked locally for the
+optional extra-workspace check; the drift detection itself runs plans through
+the Atlantis API. Set `SKIP_WORKSPACE_CHECK=true` to skip local Terraform
+entirely.
 
 # Local development
 

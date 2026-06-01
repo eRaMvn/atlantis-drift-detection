@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/cresta/atlantis-drift-detection/internal/atlantis"
@@ -49,13 +50,16 @@ func (d *Drifter) Drift(ctx context.Context) error {
 		return fmt.Errorf("failed to parse repo config: %w", err)
 	}
 	workspaces := atlantis.ConfigToWorkspaces(cfg)
+	// Run both phases even if the first reports failures, so one slow/erroring
+	// phase doesn't mask results from the other, then join any errors.
+	var errs []error
 	if err := d.FindDriftedWorkspaces(ctx, workspaces); err != nil {
-		return fmt.Errorf("failed to find drifted workspaces: %w", err)
+		errs = append(errs, fmt.Errorf("failed to find drifted workspaces: %w", err))
 	}
 	if err := d.FindExtraWorkspaces(ctx, workspaces); err != nil {
-		return fmt.Errorf("failed to find extra workspaces: %w", err)
+		errs = append(errs, fmt.Errorf("failed to find extra workspaces: %w", err))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (d *Drifter) shouldSkipDirectory(dir string) bool {
@@ -115,6 +119,16 @@ func (d *Drifter) drainAndExecute(ctx context.Context, toRun []errFunc) error {
 }
 
 func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.DirectoriesWithWorkspaces) error {
+	// A failure checking one workspace must not abort the whole run. Collect
+	// per-workspace failures (safely across parallel runs) and report them as a
+	// single aggregated error once every workspace has been attempted.
+	var failuresMu sync.Mutex
+	var failures []error
+	recordFailure := func(err error) {
+		failuresMu.Lock()
+		defer failuresMu.Unlock()
+		failures = append(failures, err)
+	}
 	runningFunc := func(dir string) errFunc {
 		return func(ctx context.Context) error {
 			if d.shouldSkipDirectory(dir) {
@@ -151,12 +165,18 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 					Workspace: workspace,
 				})
 				if err != nil {
+					wrapped := fmt.Errorf("failed to get plan summary for (%s#%s): %w", dir, workspace, err)
 					var tmp atlantis.TemporaryError
 					if errors.As(err, &tmp) && tmp.Temporary() {
-						d.Logger.Warn("Temporary error.  Will try again later.", zap.Error(err))
-						continue
+						d.Logger.Warn("Temporary error checking workspace, skipping", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
+					} else {
+						d.Logger.Error("Failed to check workspace for drift, skipping", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
 					}
-					return fmt.Errorf("failed to get plan summary for (%s#%s): %w", dir, workspace, err)
+					if nerr := d.Notification.TemporaryError(ctx, dir, workspace, err); nerr != nil {
+						d.Logger.Warn("failed to send check-failure notification", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(nerr))
+					}
+					recordFailure(wrapped)
+					continue
 				}
 				if err := d.ResultCache.StoreDriftCheckResult(ctx, cacheKey, &processedcache.DriftCheckValue{
 					When:  time.Now(),
@@ -182,7 +202,15 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 	for _, dir := range ws.SortedKeys() {
 		runs = append(runs, runningFunc(dir))
 	}
-	return d.drainAndExecute(ctx, runs)
+	if err := d.drainAndExecute(ctx, runs); err != nil {
+		return err
+	}
+	if len(failures) > 0 {
+		// Each failure is already logged individually above; surface the count and
+		// the first one so the run exits non-zero with a concise reason.
+		return fmt.Errorf("drift check failed for %d workspace(s); first failure: %w", len(failures), failures[0])
+	}
+	return nil
 }
 
 func (d *Drifter) FindExtraWorkspaces(ctx context.Context, ws atlantis.DirectoriesWithWorkspaces) error {
