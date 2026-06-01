@@ -156,3 +156,30 @@ func TestPlanSummary_EmptyProjectResultsReturnsError(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "returned no project results")
 }
+
+func TestPlanSummary_MixedLockAndChangesOn500NotDiscarded(t *testing.T) {
+	// Atlantis returns HTTP 500 whenever any project is non-successful, which
+	// includes a locked project. A request mapping to multiple projects can thus
+	// come back as 500 with one locked + one changed project; the valid parsed
+	// result must be returned (drift detected), not discarded as a server error.
+	body := `{"Error":null,"Failure":"","ProjectResults":[` +
+		`{"RepoRelDir":"infra/foo","Workspace":"default","Error":null,"Failure":"This project is currently locked by an unapplied plan from pull #1.","PlanSuccess":null},` +
+		`{"RepoRelDir":"infra/foo","Workspace":"other","Error":null,"Failure":"","PlanSuccess":{"TerraformOutput":"Plan: 1 to add, 0 to change, 0 to destroy."}}` +
+		`],"PlansDeleted":false}`
+	c := newCannedClient(t, http.StatusInternalServerError, body)
+	res, err := c.PlanSummary(context.Background(), planRequest())
+	require.NoError(t, err, "a 500 carrying valid parsed project results must not be discarded")
+	require.Len(t, res.Summaries, 2)
+	require.True(t, res.HasChanges(), "the unlocked changed project must still report drift")
+	require.False(t, res.IsLocked())
+}
+
+func TestPlanSummary_ErroredProjectMessageIsReadable(t *testing.T) {
+	// Atlantis marshals its error interface to "{}"; the surfaced message must
+	// be a readable hint, not a bare "{}".
+	c := newCannedClient(t, http.StatusInternalServerError, planErroredProjectBody)
+	_, err := c.PlanSummary(context.Background(), planRequest())
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "errored: {}")
+	require.Contains(t, err.Error(), "Atlantis")
+}

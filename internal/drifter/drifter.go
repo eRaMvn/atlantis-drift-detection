@@ -144,7 +144,10 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 				}
 				cacheVal, err := d.ResultCache.GetDriftCheckResult(ctx, cacheKey)
 				if err != nil {
-					return fmt.Errorf("failed to get cache value for %s/%s: %w", dir, workspace, err)
+					// The cache is a best-effort optimization; a read failure must not
+					// abort the run -- treat it as a miss and check the workspace.
+					d.Logger.Warn("failed to read drift cache, rechecking", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
+					cacheVal = nil
 				}
 				if cacheVal != nil {
 					if time.Since(cacheVal.When) < d.CacheValidDuration {
@@ -153,7 +156,7 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 					}
 					d.Logger.Info("Cache expired, checking again", zap.String("dir", dir), zap.String("workspace", workspace), zap.Duration("cache-age", time.Since(cacheVal.When)), zap.Duration("cache-valid-duration", d.CacheValidDuration))
 					if err := d.ResultCache.DeleteDriftCheckResult(ctx, cacheKey); err != nil {
-						return fmt.Errorf("failed to delete cache value for %s/%s: %w", dir, workspace, err)
+						d.Logger.Warn("failed to delete expired drift cache entry", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
 					}
 				}
 
@@ -169,11 +172,13 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 					var tmp atlantis.TemporaryError
 					if errors.As(err, &tmp) && tmp.Temporary() {
 						d.Logger.Warn("Temporary error checking workspace, skipping", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
+						// The TemporaryError hook is for exactly this transient/unknown
+						// case; do not route definitive errors through it.
+						if nerr := d.Notification.TemporaryError(ctx, dir, workspace, err); nerr != nil {
+							d.Logger.Warn("failed to send temporary-error notification", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(nerr))
+						}
 					} else {
 						d.Logger.Error("Failed to check workspace for drift, skipping", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
-					}
-					if nerr := d.Notification.TemporaryError(ctx, dir, workspace, err); nerr != nil {
-						d.Logger.Warn("failed to send check-failure notification", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(nerr))
 					}
 					recordFailure(wrapped)
 					continue
@@ -183,7 +188,9 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 					Error: "",
 					Drift: pr.HasChanges(),
 				}); err != nil {
-					return fmt.Errorf("failed to store cache value for %s/%s: %w", dir, workspace, err)
+					// Best-effort: failing to cache the result must not skip the drift
+					// notification below or abort the run.
+					d.Logger.Warn("failed to store drift cache result", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
 				}
 				if pr.IsLocked() {
 					d.Logger.Info("Plan is locked, skipping drift check", zap.String("dir", dir))
@@ -191,7 +198,11 @@ func (d *Drifter) FindDriftedWorkspaces(ctx context.Context, ws atlantis.Directo
 				}
 				if pr.HasChanges() {
 					if err := d.Notification.PlanDrift(ctx, dir, workspace); err != nil {
-						return fmt.Errorf("failed to notify of plan drift in %s: %w", dir, err)
+						// A lost drift alert is a real failure to surface, but it should
+						// not abort the remaining workspaces.
+						d.Logger.Error("failed to notify of plan drift", zap.String("dir", dir), zap.String("workspace", workspace), zap.Error(err))
+						recordFailure(fmt.Errorf("failed to notify of plan drift in (%s#%s): %w", dir, workspace, err))
+						continue
 					}
 				}
 			}

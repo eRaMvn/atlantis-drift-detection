@@ -106,6 +106,18 @@ func hasJSONError(raw json.RawMessage) bool {
 	return s != "" && s != "null"
 }
 
+// errorText renders a raw JSON error value for humans. Atlantis's error fields
+// are Go `error` interfaces, and a plain error has no exported fields, so it
+// marshals to "{}" -- carrying no detail. Surface a clearer hint in that case
+// rather than printing a bare "{}".
+func errorText(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "{}" {
+		return "no detail provided by the Atlantis API (check the Atlantis server logs)"
+	}
+	return s
+}
+
 // isRetryableRequestError reports whether a transport-level error returned by
 // HTTPClient.Do is transient (a timeout against a slow synchronous plan, a
 // deadline exceeded). It deliberately checks the non-deprecated Timeout()
@@ -212,16 +224,20 @@ func (c *Client) PlanSummary(ctx context.Context, req *PlanSummaryRequest) (*Pla
 	if errPresent := hasJSONError(bodyResult.Error); errPresent || bodyResult.Failure != "" {
 		msg := bodyResult.Failure
 		if errPresent {
-			msg = strings.TrimSpace(string(bodyResult.Error))
+			msg = errorText(bodyResult.Error)
 		}
 		srvErr := fmt.Errorf("atlantis plan request to %s failed (code:%d): %s", destination, resp.StatusCode, msg)
 		return nil, maybeTemporary(resp.StatusCode, srvErr)
 	}
 	if bodyResult.APIError != "" {
-		return nil, fmt.Errorf("atlantis plan request to %s failed (code:%d): %s", destination, resp.StatusCode, bodyResult.APIError)
+		// A controller-level error (e.g. apiReportError) carries an HTTP status;
+		// a 5xx here is the same transient class as the paths above.
+		apiErr := fmt.Errorf("atlantis plan request to %s failed (code:%d): %s", destination, resp.StatusCode, bodyResult.APIError)
+		return nil, maybeTemporary(resp.StatusCode, apiErr)
 	}
 	if len(bodyResult.ProjectResults) == 0 {
-		return nil, fmt.Errorf("atlantis plan request to %s returned no project results %s", destination, responseDetail(resp, fullBody.String()))
+		noResults := fmt.Errorf("atlantis plan request to %s returned no project results %s", destination, responseDetail(resp, fullBody.String()))
+		return nil, maybeTemporary(resp.StatusCode, noResults)
 	}
 
 	var ret PlanResult
@@ -234,7 +250,7 @@ func (c *Client) PlanSummary(ctx context.Context, req *PlanSummaryRequest) (*Pla
 			return nil, fmt.Errorf("project %s (workspace %s) plan failed: %s", result.RepoRelDir, result.Workspace, result.Failure)
 		}
 		if hasJSONError(result.Error) {
-			return nil, fmt.Errorf("project %s (workspace %s) plan errored: %s", result.RepoRelDir, result.Workspace, string(result.Error))
+			return nil, fmt.Errorf("project %s (workspace %s) plan errored: %s", result.RepoRelDir, result.Workspace, errorText(result.Error))
 		}
 		if result.PlanSuccess != nil {
 			ret.Summaries = append(ret.Summaries, PlanSummary{Summary: result.PlanSuccess.Summary()})
@@ -242,9 +258,9 @@ func (c *Client) PlanSummary(ctx context.Context, req *PlanSummaryRequest) (*Pla
 		}
 		return nil, fmt.Errorf("project %s (workspace %s) returned no plan result", result.RepoRelDir, result.Workspace)
 	}
-	if resp.StatusCode != http.StatusOK && !ret.IsLocked() {
-		err := fmt.Errorf("unexpected plan response from %s %s", destination, responseDetail(resp, fullBody.String()))
-		return nil, maybeTemporary(resp.StatusCode, err)
-	}
+	// Every project decoded cleanly into a lock or a plan summary, so the result
+	// is authoritative regardless of HTTP status: Atlantis returns 500 whenever
+	// any project is non-successful (which includes a locked project), so a
+	// non-200 here is expected and must not discard a valid, parsed result.
 	return &ret, nil
 }
